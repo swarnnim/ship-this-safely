@@ -1,17 +1,21 @@
 == ship-this-safely demo ==
-Flag: new-checkout | step: 10% | mode: DRY-RUN
+Flag: new-checkout | step: 10% | mode: APPLY
 
-CLI: not installed (dry-run shows the planned commands only)
+CLI: flagsmith version v2.0.0
 jq: present
 
 $ flagsmith feature create new-checkout --value old --enabled --no-input
-  (dry-run — not executed)
+  output bytes: 163
+  ✓ Created feature new-checkout (312271)
 $ flagsmith feature variant add new-checkout --value new --key new --weight 0 --no-input
-  (dry-run — not executed)
-$ bash scripts/rollout.sh new-checkout 10
-  (dry-run — not executed)
+  output bytes: 46
+  ✓ Added variant new (40812) to new-checkout
+$ bash scripts/rollout.sh new-checkout 10 --apply
+  output bytes: 1355
+  [rollout] Flag: new-checkout | step: new=10% control=90% | env: GVAEqqDZRYMzofafNQS2Fd | mode: APPLY
 $ flagsmith feature get new-checkout --json --no-input
-  (dry-run — not executed)
+  output bytes: 228
+  {
 
 ## Token efficiency — why outputs stay small
 Every read is --json + a narrow jq filter; the agent never sees a full API object.

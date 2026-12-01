@@ -1,0 +1,54 @@
+✓ Created feature new-checkout (312271)
+Feature         new-checkout (312271)
+Description     
+Type            standard
+Default value   old
+Enabled         true
+✓ Added variant new (40812) to new-checkout
+[rollout] Flag: new-checkout | step: new=10% control=90% | env: GVAEqqDZRYMzofafNQS2Fd | mode: APPLY
+[rollout] feature get output bytes: 228
+[rollout] No explicit 'old' option: control serves the remainder (90%).
+[rollout] Would run:
+  flagsmith api api/v1/environments/GVAEqqDZRYMzofafNQS2Fd/featurestates/1919049/ -X PUT --input - <<'JSON'
+{
+  "enabled": true,
+  "multivariate_feature_state_values": [
+    {
+      "multivariate_feature_option": 40812,
+      "percentage_allocation": 10
+    }
+  ]
+}
+JSON
+{"detail":"This environment uses v2 feature versioning. Use the environment feature version endpoint instead."}
+Error: PUT https://api.flagsmith.com/api/v1/environments/GVAEqqDZRYMzofafNQS2Fd/featurestates/1919049/ returned 400 Bad Request
+Think this shouldn't happen? Tell us: https://github.com/Flagsmith/flagsmith-cli/issues/new
+[rollout] Environment uses Feature Versioning v2 — using the version flow.
+[rollout] Draft version 3f2a9d19-c851-484a-8380-cc605e38bb00, state 1919050 — applying 10%.
+{"live_from":"2026-12-01T20:10:12.375683Z"}[rollout] Apply result bytes: 43 (record this in the demo log)
+[rollout] Verifying with a narrow read:
+{
+  "enabled": true,
+  "weights": [
+    {
+      "option": 40812,
+      "pct": 10.0
+    }
+  ]
+}
+[rollout] Done. If the new variant's pct above is not 10%, the step did NOT apply — stop and report it.
+{
+  "id": 312271,
+  "name": "new-checkout",
+  "type": "multivariate",
+  "default_value": "old",
+  "enabled": true,
+  "variants": [
+    {
+      "id": 40812,
+      "value": "new",
+      "weight": 0,
+      "key": "new"
+    }
+  ]
+}

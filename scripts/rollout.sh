@@ -24,8 +24,9 @@
 #   {"enabled": true,
 #    "multivariate_feature_state_values": [
 #      {"multivariate_feature_option": <new option id>, "percentage_allocation": <pct>}]}
-# The feature-state id and option ids are read from
-# `flagsmith feature get <flag> --json` — never guessed. If the `new`
+# Option ids are read from `flagsmith feature get <flag> --json`
+# (.variants[] in CLI v2.0.0); the feature-state id is resolved from
+# the featurestates endpoint by feature id — never guessed. If the `new`
 # option id cannot be resolved, the script stops and says so instead
 # of writing.
 set -u
@@ -88,9 +89,20 @@ FEATURE_JSON="$(flagsmith feature get "$FLAG" --json --no-input 2>&1)" || {
 }
 echo "$FEATURE_JSON" | wc -c | xargs echo "[rollout] feature get output bytes:"
 
-STATE_ID="$(echo "$FEATURE_JSON" | jq -r '.feature_state.id // .feature_states[0].id // empty' 2>/dev/null)"
-NEW_OPT="$(echo "$FEATURE_JSON" | jq -r '.multivariate_options[]? | select(.key=="new" or .value=="new") | .id' 2>/dev/null | head -1)"
-OLD_OPT="$(echo "$FEATURE_JSON" | jq -r '.multivariate_options[]? | select(.key=="old" or .value=="old") | .id' 2>/dev/null | head -1)"
+# CLI v2.0.0 `feature get --json` shape (verified live 2 Dec 2026):
+# {id, name, type, default_value, enabled, variants: [{id, value, weight, key}]}
+# Option ids come from .variants[]; the feature-state id is resolved
+# from the featurestates endpoint by feature id — read, never guessed.
+FEATURE_ID="$(echo "$FEATURE_JSON" | jq -r '.id // empty' 2>/dev/null)"
+NEW_OPT="$(echo "$FEATURE_JSON" | jq -r '(.variants // .multivariate_options // [])[] | select(.key=="new" or .value=="new") | .id' 2>/dev/null | head -1)"
+OLD_OPT="$(echo "$FEATURE_JSON" | jq -r '(.variants // .multivariate_options // [])[] | select(.key=="old" or .value=="old") | .id' 2>/dev/null | head -1)"
+STATE_ID=""
+if [ -n "$FEATURE_ID" ]; then
+  STATE_ID="$(flagsmith api "api/v1/environments/$ENV_KEY/featurestates/?feature=$FEATURE_ID" --no-input 2>/dev/null | jq -r '(if type=="array" then . else .results end)[0].id // empty' 2>/dev/null)"
+fi
+if [ -z "$STATE_ID" ]; then
+  STATE_ID="$(echo "$FEATURE_JSON" | jq -r '.feature_state.id // .feature_states[0].id // empty' 2>/dev/null)"
+fi
 
 if [ -z "$STATE_ID" ] || [ -z "$NEW_OPT" ]; then
   log "Could not resolve ids from 'flagsmith feature get $FLAG --json'."
@@ -122,10 +134,38 @@ if [ "$APPLY" -eq 0 ]; then
   exit 0
 fi
 
-echo "$BODY" | flagsmith api "api/v1/environments/$ENV_KEY/featurestates/$STATE_ID/" -X PUT --input - --no-input | tee /tmp/rollout-result.json
+echo "$BODY" | flagsmith api "api/v1/environments/$ENV_KEY/featurestates/$STATE_ID/" -X PUT --input - --no-input > /tmp/rollout-result.json 2>&1 || true
+cat /tmp/rollout-result.json
+
+# Feature Versioning v2 environments reject the legacy PUT (verified
+# live 2 Dec 2026: "This environment uses v2 feature versioning").
+# Fall back to the versioning flow: create a draft version, edit its
+# feature state, publish. Ids are resolved from API reads throughout.
+if grep -q "v2 feature versioning" /tmp/rollout-result.json; then
+  log "Environment uses Feature Versioning v2 — using the version flow."
+  ENV_ID="$(flagsmith api "api/v1/environments/$ENV_KEY/" --no-input 2>/dev/null | jq -r '.id // empty')"
+  CONTROL_VALUE="$(flagsmith api "api/v1/environments/$ENV_KEY/featurestates/$STATE_ID/" --no-input 2>/dev/null | jq -r '.feature_state_value // "old"')"
+  DRAFT_UUID="$(echo '{}' | flagsmith api "api/v1/environments/$ENV_ID/features/$FEATURE_ID/versions/" -X POST --input - --no-input 2>/dev/null | jq -r '.uuid // empty')"
+  DRAFT_STATE="$(flagsmith api "api/v1/environments/$ENV_ID/features/$FEATURE_ID/versions/$DRAFT_UUID/featurestates/" --no-input 2>/dev/null | jq -r '(if type=="array" then . else .results end)[0].id // empty')"
+  DRAFT_MV_ID="$(flagsmith api "api/v1/environments/$ENV_ID/features/$FEATURE_ID/versions/$DRAFT_UUID/featurestates/" --no-input 2>/dev/null | jq -r --argjson opt "$NEW_OPT" '(if type=="array" then . else .results end)[0].multivariate_feature_state_values[] | select(.multivariate_feature_option==$opt) | .id' | head -1)"
+  if [ -z "$ENV_ID" ] || [ -z "$DRAFT_UUID" ] || [ -z "$DRAFT_STATE" ] || [ -z "$DRAFT_MV_ID" ]; then
+    log "Could not resolve v2 version ids. Nothing published — stop and report."
+    exit 1
+  fi
+  log "Draft version $DRAFT_UUID, state $DRAFT_STATE — applying $PCT%."
+  V2_BODY="$(jq -n --argjson mvid "$DRAFT_MV_ID" --argjson opt "$NEW_OPT" --argjson pct "$PCT" --arg cv "$CONTROL_VALUE" \
+    '{enabled: true, feature_state_value: {type: "unicode", value: $cv}, multivariate_feature_state_values: [{id: $mvid, multivariate_feature_option: $opt, percentage_allocation: $pct}]}')"
+  if echo "$V2_BODY" | flagsmith api "api/v1/environments/$ENV_ID/features/$FEATURE_ID/versions/$DRAFT_UUID/featurestates/$DRAFT_STATE/" -X PUT --input - --no-input > /tmp/rollout-v2.json 2>&1; then
+    echo '{}' | flagsmith api "api/v1/environments/$ENV_ID/features/$FEATURE_ID/versions/$DRAFT_UUID/publish/" -X POST --input - --no-input | tee /tmp/rollout-result.json
+  else
+    log "Draft edit failed — not publishing. Error:"
+    cat /tmp/rollout-v2.json >&2
+    exit 1
+  fi
+fi
 BYTES="$(wc -c < /tmp/rollout-result.json)"
 log "Apply result bytes: $BYTES (record this in the demo log)"
 
 log "Verifying with a narrow read:"
-flagsmith feature get "$FLAG" --json --no-input | jq '{enabled: .enabled, weights: [(.feature_state.multivariate_feature_state_values // .multivariate_feature_state_values // [])[] | {option: .multivariate_feature_option, pct: .percentage_allocation}]}'
+flagsmith api "api/v1/environments/$ENV_KEY/featurestates/?feature=$FEATURE_ID" --no-input | jq '(if type=="array" then . else .results end)[0] | {enabled: .enabled, weights: [.multivariate_feature_state_values[] | {option: .multivariate_feature_option, pct: .percentage_allocation}]}'
 log "Done. If the new variant's pct above is not $PCT%, the step did NOT apply — stop and report it."
