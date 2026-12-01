@@ -1,0 +1,22 @@
+== ship-this-safely demo ==
+Flag: new-checkout | step: 10% | mode: DRY-RUN
+
+CLI: not installed (dry-run shows the planned commands only)
+jq: present
+
+$ flagsmith feature create new-checkout --value old --enabled --no-input
+  (dry-run — not executed)
+$ flagsmith feature variant add new-checkout --value new --key new --weight 0 --no-input
+  (dry-run — not executed)
+$ bash scripts/rollout.sh new-checkout 10
+  (dry-run — not executed)
+$ flagsmith feature get new-checkout --json --no-input
+  (dry-run — not executed)
+
+## Token efficiency — why outputs stay small
+Every read is --json + a narrow jq filter; the agent never sees a full API object.
+Measured on demo/feature-get-sample.json (sample in the documented response shape):
+  full feature get object: 1303 bytes
+  after the verify jq filter: 83 bytes
+
+Demo log written to demo/demo-log.md
