@@ -1,10 +1,9 @@
 # Toggle Wars 2026 — submission form text (late submission)
 
-Paste-ready text for the WeMakeDevs submission form. Replace the three
-`{{…}}` placeholders before submitting: the public GitHub repo URL, the
-demo video URL, and the live demo-run token count (from
-`ship-this-safely/demo/demo-log.md` after the `--apply` run — see
-`LIVE_RUN.md`).
+Paste-ready text for the WeMakeDevs submission form. One `{{…}}`
+placeholder remains: the demo video URL. (The public GitHub repo URL
+and the live demo-run token count — 843, from
+`ship-this-safely/demo/demo-log.md` — are filled in.)
 
 ---
 
@@ -26,10 +25,15 @@ https://github.com/swarnnim/ship-this-safely
 
 **Token count of the demo run** (Flagsmith Agent Skills track)
 
-843 tokens — measured by the skill itself: every
-command output the agent read during the live run, counted with
-tiktoken (`cl100k_base`) from the saved transcript + outputs
-(`ship-this-safely/demo/demo-log.md`). Dry-run baseline: 218 tokens.
+843 tokens = 285 (transcript, 993 bytes) + 558
+(command outputs, 1792 bytes) — measured by the skill itself with
+tiktoken (`cl100k_base`) over all text the agent read during the
+live run; count both saved files and add to reproduce
+(`ship-this-safely/demo/demo-log.md` carries the method, the
+exclusions — skill loading and one-time setup are not counted —
+and the note that truncated first lines are counted in both files,
+so 843 slightly overcounts unique text, kept as measured).
+Dry-run baseline: 231 tokens.
 
 ---
 
@@ -59,32 +63,41 @@ flag: control `old`, variant `new`, 10% → 50% → 100%.
 step is a Flagsmith CLI command. The skill binds the repo with
 `flagsmith init`, creates the flag and variant (`feature create`,
 `feature variant add`), sets the rollout percentage through the
-documented feature-state endpoint via `flagsmith api`
-(`multivariate_feature_state_values`), and verifies each step by
-reading the flag back (`feature get --json` with a narrow filter).
-Rollback is the same call at 0%. Authentication works interactively
+Feature Versioning v2 flow via `flagsmith api` (draft version →
+edit the draft featurestate → publish; the legacy feature-state PUT
+is the fallback on non-v2 environments), and verifies each step by
+an asserted read-back. Rollback is the same flow at 0%. The whole
+example ran live on a real project: 10% → 50% → 100% → rollback 0%
+→ 100%, each step read-back verified. Authentication works interactively
 (`flagsmith login`) and non-interactively for agents/CI via the
 `FLAGSMITH_API_KEY` environment variable (Master API Key) — no browser
 step, no key ever printed or committed. The CLI chains naturally with
 git/gh/CI, and the plan, approval and audit log live in the repo.
 
 **Safety.** No write without an approved plan and a rollback rule
-(a number and a time window, decided up front). Dry-run first, every
-time. Feature-state and option ids are resolved from live
-`feature get --json` output — never guessed; if they can't be
-resolved, the script stops and writes nothing. Every apply is verified
-by reading the flag back; if the percentage doesn't match, the step is
-reported as not applied. Production changes need explicit approval,
-and a plan approval covers only the steps in the plan.
+(a number and a time window, decided up front). The approval is
+recorded in a `.rollout-approval` artefact (flag, percentages, who,
+when, rollback rule), and `rollout.sh --apply` refuses to write
+without a matching one — the gate is mechanical, not just
+conversational. Dry-run first, every time. Feature-state and option
+ids are resolved from live `feature get --json` output — never
+guessed; if they can't be resolved, the script stops and writes
+nothing. Every apply is verified by an asserted read-back: a
+percentage mismatch exits non-zero and the step is reported as not
+applied. Production changes need explicit approval, and a plan
+approval covers only the steps in the plan. A 12-test stub-CLI suite
+(`tests/stub-test.sh`) proves these behaviours without an account.
 
 **Token efficiency.** Every read is `--json` plus a narrow filter (the
 CLI's built-in `--jq`, or a jq pipe) — the agent never reads a full
-API object. Measured on the shipped sample response: 1303 bytes full
-→ 83 bytes after the verify filter (94% smaller). The demo run's token
-count is measured by the skill itself from the saved transcript and
-command outputs (tiktoken `cl100k_base`): 843 tokens
-live, 218 tokens in dry-run. The count is reproducible from the repo:
-`demo/demo-transcript.txt` + `demo/demo-outputs.txt`.
+API object. Measured on the real CLI v2 `feature get --json` output
+recorded in the live run: 228 bytes full → 54 bytes after the narrow
+filter (76% smaller); the verify read is 57 bytes. The demo run's
+token count is measured by the skill itself from the saved
+transcript and command outputs (tiktoken `cl100k_base`): 843 tokens
+live (285 + 558), 231 tokens in dry-run. The count is reproducible
+from the repo: count `demo/demo-transcript.txt` +
+`demo/demo-outputs.txt` and add.
 
 **How to try it.** `bash ship-this-safely/scripts/demo-run.sh` runs the
 whole worked example in dry-run — no Flagsmith account needed — and
@@ -104,7 +117,9 @@ jq, tiktoken (token counting), Agent Skills format (agentskills.io)
 1. `ship-this-safely/SKILL.md` — the 5-step workflow, safety rules and
    token rules.
 2. `bash ship-this-safely/scripts/demo-run.sh` — dry-run + measured
-   token count (218) in under a minute, no account needed.
+   token count (231) in under a minute, no account needed;
+   `bash ship-this-safely/tests/stub-test.sh` — the 12-test stub-CLI
+   suite (approval gate, v2 publish, asserting verify).
 3. The demo video — plan, approval gate, dry-run, token count, and the
    live 10% step with read-back verification.
 4. `ship-this-safely/references/cli-cheatsheet.md` — every CLI command

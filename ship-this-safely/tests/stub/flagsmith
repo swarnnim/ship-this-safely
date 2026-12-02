@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# stub flagsmith — test double for the Flagsmith CLI v2.0.0 surface
+# that ship-this-safely uses. State lives in $STUB_STATE_DIR:
+#   pct        current applied percentage of the `new` variant
+#   pending    percentage staged in a v2 draft (applied on publish)
+#   writes.log one line per write call (for assertions)
+# Scenario switches (env):
+#   STUB_V2=0          versions endpoint unavailable (legacy env)
+#   STUB_NO_NEW_OPT=1  feature get has no `new` variant (unresolvable)
+#   STUB_VERIFY_PCT=N  featurestates read reports N% (verify mismatch)
+set -u
+STATE_DIR="${STUB_STATE_DIR:-/tmp/stub-flagsmith-state}"
+mkdir -p "$STATE_DIR"
+PCT_FILE="$STATE_DIR/pct"; PENDING_FILE="$STATE_DIR/pending"; LOG_FILE="$STATE_DIR/writes.log"
+[ -f "$PCT_FILE" ] || echo 0 > "$PCT_FILE"
+
+log_write() { echo "$*" >> "$LOG_FILE"; }
+current_pct() { if [ -n "${STUB_VERIFY_PCT:-}" ]; then echo "$STUB_VERIFY_PCT"; else cat "$PCT_FILE"; fi; }
+
+case "${1:-}" in
+  --version) echo "flagsmith version v2.0.0"; exit 0 ;;
+  feature)
+    case "${2:-}" in
+      get)
+        if [ "${STUB_NO_NEW_OPT:-0}" = "1" ]; then
+          printf '{\n  "id": 312271,\n  "name": "new-checkout",\n  "type": "multivariate",\n  "default_value": "old",\n  "enabled": true,\n  "variants": []\n}\n'
+        else
+          printf '{\n  "id": 312271,\n  "name": "new-checkout",\n  "type": "multivariate",\n  "default_value": "old",\n  "enabled": true,\n  "variants": [\n    {\n      "id": 40812,\n      "value": "new",\n      "weight": 0,\n      "key": "new"\n    }\n  ]\n}\n'
+        fi
+        exit 0 ;;
+      create) log_write "feature-create"; echo "✓ Created feature new-checkout (312271)"; exit 0 ;;
+      variant) log_write "variant-add"; echo "✓ Added variant new (40812) to new-checkout"; exit 0 ;;
+    esac ;;
+  api)
+    PATH_ARG="${2:-}"; METHOD="GET"; HAS_INPUT=0
+    shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -X) METHOD="$2"; shift 2 ;;
+        --input) HAS_INPUT=1; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    BODY=""
+    [ "$HAS_INPUT" -eq 1 ] && BODY="$(cat)"
+    case "$PATH_ARG" in
+      */versions/*/publish/)
+        log_write "publish"
+        [ -f "$PENDING_FILE" ] && cp "$PENDING_FILE" "$PCT_FILE"
+        echo '{"live_from":"2026-12-02T00:00:00.000000Z"}'; exit 0 ;;
+      */versions/*/featurestates/*/)
+        if [ "$METHOD" = "PUT" ]; then
+          NEW_PCT="$(echo "$BODY" | jq -r '.multivariate_feature_state_values[0].percentage_allocation // empty' 2>/dev/null)"
+          echo "$NEW_PCT" > "$PENDING_FILE"
+          log_write "draft-put pct=$NEW_PCT"
+          echo '{}'; exit 0
+        fi ;;
+      */versions/*/featurestates/)
+        echo '[{"id":1919050,"multivariate_feature_state_values":[{"id":6601,"multivariate_feature_option":40812,"percentage_allocation":0}]}]'
+        exit 0 ;;
+      */versions/)
+        if [ "${STUB_V2:-1}" = "0" ]; then
+          echo '{"detail":"Not found."}'; exit 0
+        fi
+        log_write "versions-create"
+        echo '{"uuid":"draft-uuid-1"}'; exit 0 ;;
+      */featurestates/*/)
+        if [ "$METHOD" = "PUT" ]; then
+          NEW_PCT="$(echo "$BODY" | jq -r '.multivariate_feature_state_values[0].percentage_allocation // empty' 2>/dev/null)"
+          echo "$NEW_PCT" > "$PCT_FILE"
+          log_write "legacy-put pct=$NEW_PCT"
+          echo '{"enabled":true}'; exit 0
+        fi
+        echo '{"id":1919049,"feature_state_value":"old","enabled":true}'
+        exit 0 ;;
+      */featurestates/*)
+        echo "[{\"id\":1919049,\"enabled\":true,\"feature_state_value\":\"old\",\"multivariate_feature_state_values\":[{\"id\":5501,\"multivariate_feature_option\":40812,\"percentage_allocation\":$(current_pct)}]}]"
+        exit 0 ;;
+      api/v1/environments/*/)
+        echo '{"id":122755}'; exit 0 ;;
+    esac
+    echo "stub: unhandled api call: $METHOD $PATH_ARG" >&2; exit 1 ;;
+esac
+echo "stub: unhandled command: $*" >&2; exit 1

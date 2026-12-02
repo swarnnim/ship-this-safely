@@ -36,3 +36,30 @@ $ flagsmith feature get new-checkout --json --no-input
 - Command outputs (demo/demo-outputs.txt): 1792 bytes, 558 tokens
 - **Total: 843 tokens** (method: tiktoken cl100k_base)
 - Reproduce: `python3 -c "import tiktoken;print(len(tiktoken.get_encoding('cl100k_base').encode(open('demo/demo-transcript.txt').read())))"`
+
+## Correction note (post-run, 2 Dec 2026)
+
+The log above is the live run's record, unaltered. Three framing
+corrections from a post-run review:
+
+- **Reproduce the 843 by counting BOTH files and adding.** The
+  reproduce line above counts only the transcript (285 tokens), not
+  the total. Correct reproduce:
+  `python3 -c "import tiktoken;e=tiktoken.get_encoding('cl100k_base');print(sum(len(e.encode(open(f).read())) for f in ['demo/demo-transcript.txt','demo/demo-outputs.txt']))"`
+  → 285 + 558 = 843.
+- **Exclusions.** The 843 covers the demo run only: skill loading
+  (SKILL.md + references), one-time setup (CLI install/auth/init),
+  and the 50%/100%/0%/100% continuation steps
+  (`demo/rollout-continuation.md`) are not in the 843. The transcript
+  repeats the first line of each command output, so those truncated
+  lines are counted in both files — 843 is a slight overcount of
+  unique text, kept as measured.
+- **Token-efficiency sample superseded.** The "1303 bytes → 83 bytes"
+  measurement above was taken on a synthetic REST-shaped sample that
+  does not match CLI v2 output. Re-measured on the real CLI v2
+  `feature get --json` output recorded in `demo/demo-outputs.txt`
+  (now `demo/feature-get-sample.json`): **228 bytes full → 54 bytes
+  after the narrow jq filter `{enabled, variants: [.variants[] |
+  {id, weight}]}` (76% smaller)**. The verify read on the
+  featurestates endpoint recorded in this run is narrower still:
+  57 bytes (enabled + weights only).

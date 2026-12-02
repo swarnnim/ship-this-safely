@@ -4,7 +4,7 @@ description: Ship a code change behind a flagged, gradual rollout with rollback 
 license: MIT
 compatibility: Flagsmith CLI v2+ and jq; git and gh for chaining. No Flagsmith account needed to read this skill — one is needed to run it.
 metadata:
-  author: Sam Rock
+  author: Swarnnim Agnihotri
   version: "0.1.0"
 ---
 
@@ -71,27 +71,53 @@ Show the plan. Stop. Do not run any write command.
 The user approves the plan — typed `yes`, or an explicit "go". Approval of
 the plan is approval of every step in it, including the rollback rule.
 If the user changes a step, re-show the plan and get approval again.
-Record the approval in the audit log (who, when, what was approved).
+Record the approval in the audit log (who, when, what was approved) —
+and write the approval artefact `.rollout-approval` in the skill
+directory, so the gate is mechanical, not just conversational:
+
+```
+flag=<flag>
+percents=10,50,100,0
+approved_by=<who approved>
+date=<when>
+rollback_rule=<the concrete trigger>
+```
+
+`scripts/rollout.sh --apply` refuses to write unless this file
+exists and covers the requested flag and percentage.
 
 ### 3. Apply, one step at a time
 
-Run `scripts/rollout.sh <flag> <percent>` for each step. It defaults to
-dry-run: it prints the exact commands and stops. Pass `--apply` to run them.
+First step only, the agent creates the flag and variant (skip if the
+flag exists):
 
-What it does per step:
-
-1. `flagsmith feature create <flag> --value old --enabled`
-   (first step only; skip if the flag exists). The flag's own value is
-   the control — current behaviour.
+1. `flagsmith feature create <flag> --value old --enabled` — the
+   flag's own value is the control, current behaviour.
 2. `flagsmith feature variant add <flag> --value new --key new --weight 0`
-   (first step only). The variant is the change; weight 0 serves nobody.
-3. Set the `new` variant's percentage with `flagsmith api` (see
-   `references/cli-cheatsheet.md` for the exact call): the feature-state id
-   and option id come from `flagsmith feature get <flag> --json`, never
-   from memory. The control serves the remainder.
-4. Verify with `flagsmith feature get <flag> --json | jq <narrow filter>`
-   — the output must show the percentage you just set. If it does not,
-   stop: the step did not apply.
+   — the variant is the change; weight 0 serves nobody.
+
+Then run `scripts/rollout.sh <flag> <percent>` for each step. It
+defaults to dry-run: it prints the exact commands and stops. Pass
+`--apply` to run them (the approval artefact from step 2 must exist).
+
+What `rollout.sh` does per step — it resolves ids from live
+`feature get --json`, sets one percentage step, and verifies by
+read-back. It does not create the flag or variant; creation is the
+agent's job (in the worked example, `scripts/demo-run.sh` runs the
+create commands before the first step).
+
+3. Set the `new` variant's percentage with `flagsmith api` via the
+   Feature Versioning v2 flow (draft version → edit the draft
+   featurestate with a typed `feature_state_value` → publish; see
+   `references/cli-cheatsheet.md` for the exact calls). On
+   environments without v2 versioning, the script falls back to the
+   legacy featurestates PUT. The feature-state id and option ids
+   come from `flagsmith feature get <flag> --json`, never from
+   memory. The control serves the remainder.
+4. Verify with a narrow read-back of the featurestates endpoint. The
+   script asserts the read-back percentage numerically and exits
+   non-zero on a mismatch — if it does not match, stop: the step did
+   not apply.
 
 If any command fails, stop at that step. Do not guess, retry with different
 flags, or work around it — show the exact error.
@@ -114,7 +140,10 @@ trigger:
 
 1. Remove the old path in code (the branch behind the flag) — a separate
    code change, approved like any other.
-2. Disable the flag with the same `flagsmith api` call, `enabled: false`.
+2. Disable the flag: on v2 environments, draft-edit the featurestate
+   with `enabled: false` and publish (same flow as a percentage
+   step); on legacy environments, the featurestates PUT with
+   `enabled: false`.
 3. Delete the flag in the dashboard when the project no longer needs it.
 4. Write the final entry in the audit log: flag, steps, percentages,
    watch results, cleanup done.
@@ -122,8 +151,14 @@ trigger:
 ## Safety rules (judged explicitly)
 
 - No write without an approved plan and a rollback rule.
+- The approval is recorded in `.rollout-approval` (flag, percentages,
+  who, when, rollback rule); `rollout.sh --apply` refuses to write
+  without a matching artefact.
 - Dry-run first, every time. The script defaults to dry-run; `--apply` is
   the only way to write.
+- Every apply is verified by an asserted read-back: a percentage
+  mismatch exits non-zero — never report a step as applied on
+  anything less.
 - Production changes need the user's explicit approval for that step — a
   plan approval covers the steps in the plan, nothing beyond it.
 - Never print API keys or tokens. Never commit them.
@@ -134,15 +169,23 @@ trigger:
 
 - Always fetch with `--json` and filter before reading — the CLI's own
   `--jq <expr>` flag, or a `jq` pipe. Never print a full API response.
-  Example: `flagsmith feature get new-checkout --json --jq '.multivariate_options'`.
-  Measured on the shipped sample object: 1303 bytes full → 83 bytes
-  after the narrow verify filter.
+  Example: `flagsmith feature get new-checkout --json --jq '.variants'`.
+  Measured on the real CLI v2 `feature get --json` output recorded
+  in the live run: 228 bytes full → 54 bytes after the narrow filter
+  `{enabled, variants: [.variants[] | {id, weight}]}` (76% smaller).
+  The verify read on the featurestates endpoint is 57 bytes recorded.
 - Record the byte count of each command's output (`wc -c`) in the demo
   log. Small output is the point: fetch only what the next step needs.
 - The demo run's token count is measured, not estimated by eye:
-  `scripts/demo-run.sh` saves the run transcript and counts its tokens
-  (tiktoken `cl100k_base` when available; a labelled bytes/4 estimate
-  otherwise). Dry-run measured: 218 tokens.
+  `scripts/demo-run.sh` saves the run transcript (and, in apply
+  mode, every command's full output) and counts tokens (tiktoken
+  `cl100k_base` when available; a labelled bytes/4 estimate
+  otherwise). Live run: 843 tokens = 285 (demo/demo-transcript.txt,
+  993 bytes) + 558 (demo/demo-outputs.txt, 1792 bytes) — count BOTH
+  files and add to reproduce. Exclusions: skill loading and one-time
+  setup are not counted; the transcript repeats each output's first
+  line, so 843 slightly overcounts unique text, kept as measured.
+  Dry-run measured: 231 tokens.
 - Chain with `git`, `gh`, `grep` and CI instead of re-fetching: the
   plan, the approval and the log live in the repo.
 

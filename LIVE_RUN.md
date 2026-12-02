@@ -58,16 +58,35 @@ If that returns your project, auth and the API path form are good.
 
 ```bash
 bash scripts/demo-run.sh
-# → demo/demo-log.md — expect "Token count: 218 tokens"
+# → demo/dry-run/demo-log.md — expect "Token count: 231 tokens"
+#   (867-byte transcript; 232 if the Flagsmith CLI is not on PATH —
+#   the CLI/jq presence lines are the only variance. A dry run never
+#   touches the live evidence in demo/.)
 ```
 
 ## 3. Approve the plan, then apply the 10% step
+
+> **Feature Versioning v2 (verified live 2 Dec 2026).** Current
+> Flagsmith environments use v2 feature versioning: the legacy
+> featurestates PUT returns 400 `This environment uses v2 feature
+> versioning`. Percentage steps go through the version flow — POST
+> `environments/{env_id}/features/{feature_id}/versions/` (draft) →
+> PUT the draft featurestate with a typed `feature_state_value`
+> (`{"type":"unicode","value":...}`) → POST
+> `.../versions/{uuid}/publish/`. `rollout.sh` runs this flow first
+> and falls back to the legacy PUT only when the versions endpoint
+> is unavailable. Note: `flagsmith feature variant update --weight`
+> only moves the option default, not the environment allocation —
+> verified by read-back.
 
 Plan (from the skill's worked example): flag `new-checkout`, control
 `old`, variant `new`; steps 10% → 50% → 100%; rollback if checkout
 errors exceed 1% for 5 minutes; watch 30 minutes per step. The human
 approves this plan before the next command — that approval is the
-skill's safety gate, not a formality.
+skill's safety gate, not a formality. `demo-run.sh --apply` records
+the approval in `.rollout-approval` (flag, percents 10,50,100,0,
+approved_by, date, rollback_rule); `rollout.sh --apply` refuses to
+write without a matching artefact.
 
 ```bash
 bash scripts/demo-run.sh --apply
@@ -78,7 +97,7 @@ This runs, in order:
 ```bash
 flagsmith feature create new-checkout --value old --enabled
 flagsmith feature variant add new-checkout --value new --key new --weight 0
-bash scripts/rollout.sh new-checkout 10 --apply   # resolves ids, PUTs 10%, verifies
+bash scripts/rollout.sh new-checkout 10 --apply   # resolves ids, applies 10% via the v2 flow, asserts the read-back
 flagsmith feature get new-checkout --json          # final verify read
 ```
 
@@ -110,25 +129,42 @@ bash scripts/rollout.sh new-checkout 0 --apply
 ## 5. Capture the token count
 
 ```bash
-grep -A6 "Token count" demo/demo-log.md
-# reproduce the transcript count exactly:
-python3 -c "import tiktoken;print(len(tiktoken.get_encoding('cl100k_base').encode(open('demo/demo-transcript.txt').read())))"
+grep -A8 "Token count" demo/demo-log.md
+# reproduce the total exactly — count BOTH files and add
+# (the transcript alone is only part of the count):
+python3 -c "import tiktoken;e=tiktoken.get_encoding('cl100k_base');print(sum(len(e.encode(open(f).read())) for f in ['demo/demo-transcript.txt','demo/demo-outputs.txt']))"
 ```
 
-In apply mode the log also totals `demo/demo-outputs.txt` (every
-command's full output) — transcript tokens + output tokens = the
-reported live count. Paste that total into `SUBMISSION.md` where
-marked, and say it in the video.
+In apply mode the log totals `demo/demo-transcript.txt` +
+`demo/demo-outputs.txt` (every command's full output) — transcript
+tokens + output tokens = the reported live count (843 on 2 Dec
+2026: 285 + 558). Exclusions: skill loading and one-time setup are
+not counted; the transcript repeats each output's first line, so
+the total slightly overcounts unique text, kept as measured. Paste
+that total into `SUBMISSION.md` where marked, and say it in the
+video.
 
 ## 6. Cleanup (after the demo)
 
+Disable the flag. On v2 environments (the verified-live case),
+draft-edit the featurestate with `enabled: false` and publish —
+the same version flow as a percentage step:
+
 ```bash
-# disable the flag (same endpoint, enabled: false)
-flagsmith feature get new-checkout --json --jq '.feature_state.id'
-flagsmith api api/v1/environments/<environment key>/featurestates/<state id>/ -X PUT --input - <<'JSON'
-{"enabled": false}
+ENV_ID=<numeric environment id>   # flagsmith api api/v1/environments/<key>/ | jq .id
+FID=<feature id>                  # flagsmith feature get new-checkout --json | jq .id
+# draft version
+flagsmith api api/v1/environments/$ENV_ID/features/$FID/versions/ -X POST --input - <<'JSON'
+{}
 JSON
+# → {"uuid": "..."}; read the draft featurestates for the state id,
+# then PUT the draft state with enabled:false + the typed control
+# value, and POST .../versions/<uuid>/publish/
 ```
+
+Legacy environments only: the featurestates PUT with
+`{"enabled": false}` (state id from
+`api/v1/environments/<key>/featurestates/?feature=<feature id>`).
 
 Then delete the flag in the dashboard when the demo project no longer
 needs it, and revoke the Master API Key if it was created only for
@@ -141,12 +177,11 @@ this demo.
   uses that form. If it still 404s, try the leading-slash form
   `/api/v1/environments/…`. `rollout.sh` prints the exact call before
   applying — edit the path in the script once, re-run dry-run, then apply.
-- **Native alternative for weights.** `flagsmith feature variant
-  update new-checkout new --weight 10` sets a variant's weight
-  directly. Whether it moves the environment allocation or only the
-  option default is unverified — if you use it, verify by read-back
-  (and the dashboard) that the environment percentage moved; if it
-  didn't, use the `api` PUT path in `rollout.sh`.
+- **Native alternative for weights — do not use for steps.**
+  `flagsmith feature variant update new-checkout new --weight 10`
+  only moves the option default, not the environment allocation
+  (verified by read-back 2 Dec 2026). Use the v2 version flow in
+  `rollout.sh`.
 - **The PUT is rejected (allocations must sum to 100).** Create the
   explicit control option and re-run — `rollout.sh` detects it and
   sends both allocations automatically:
@@ -163,8 +198,6 @@ this demo.
   `flagsmith eval`), and that it belongs to the organisation that owns
   the project.
 
-
-- **Environment uses Feature Versioning v2 (verified live 2 Dec 2026).** The legacy featurestates PUT returns 400 `This environment uses v2 feature versioning`. `rollout.sh` detects this and falls back to the version flow: POST `environments/{env_id}/features/{feature_id}/versions/` (draft) → PUT the draft featurestate with a typed `feature_state_value` (`{"type":"unicode","value":...}`) → POST `.../versions/{uuid}/publish/`. Note: `flagsmith feature variant update --weight` only moves the option default, not the environment allocation — verified by read-back.
 
 ## REST fallback (no CLI)
 
@@ -198,11 +231,24 @@ curl -s -H "$AUTH" "$API/environments/$ENV/featurestates/?feature=$FID" \
   | jq '.results[0].id'
 SID=<feature-state id>; NEW=<new option id from step 2>
 
-# 4. apply the 10% step
+# 4. apply the 10% step — Feature Versioning v2 flow (verified live)
+EID=<numeric environment id>   # GET $API/environments/$ENV/ → .id
+UUID=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  $API/environments/$EID/features/$FID/versions/ -d '{}' | jq -r .uuid)
+DSID=<draft state id>; MV=<draft mv id for option $NEW>
+#   (both from GET $API/environments/$EID/features/$FID/versions/$UUID/featurestates/)
 curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
-  $API/environments/$ENV/featurestates/$SID/ \
-  -d "{\"enabled\":true,\"multivariate_feature_state_values\":[{\"multivariate_feature_option\":$NEW,\"percentage_allocation\":10}]}" \
-  | tee -a demo/demo-outputs.txt | jq '{enabled, multivariate_feature_state_values}'
+  $API/environments/$EID/features/$FID/versions/$UUID/featurestates/$DSID/ \
+  -d "{\"enabled\":true,\"feature_state_value\":{\"type\":\"unicode\",\"value\":\"old\"},\"multivariate_feature_state_values\":[{\"id\":$MV,\"multivariate_feature_option\":$NEW,\"percentage_allocation\":10}]}" \
+  | tee -a demo/demo-outputs.txt
+curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  $API/environments/$EID/features/$FID/versions/$UUID/publish/ -d '{}' \
+  | tee -a demo/demo-outputs.txt
+
+# Legacy fallback (non-v2 environments only): the featurestates PUT
+# curl -s -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+#   $API/environments/$ENV/featurestates/$SID/ \
+#   -d "{\"enabled\":true,\"multivariate_feature_state_values\":[{\"multivariate_feature_option\":$NEW,\"percentage_allocation\":10}]}"
 
 # 5. verify + token count (same method as the CLI path)
 curl -s -H "$AUTH" "$API/environments/$ENV/featurestates/$SID/" \

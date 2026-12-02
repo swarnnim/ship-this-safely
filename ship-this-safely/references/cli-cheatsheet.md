@@ -65,8 +65,10 @@ flagsmith feature create <flag> --value old --enabled
 flagsmith feature variant add <flag> --value new --key new --weight 0
 
 # Read a flag, JSON only — then filter, never dump the whole object:
+# (CLI v2.0.0 shape: {id, name, type, default_value, enabled,
+#  variants: [{id, value, weight, key}]})
 flagsmith feature get <flag> --json
-flagsmith feature get <flag> --json --jq '.multivariate_options'
+flagsmith feature get <flag> --json --jq '.variants'
 ```
 
 ## Generic API calls
@@ -82,43 +84,70 @@ flagsmith api api/v1/environments/<key>/featurestates/<id>/ -X PUT --input -
 Agent safety: add `--no-input` to every command — the CLI then fails
 instead of prompting or opening a browser.
 
-## Setting rollout percentages (the one step to verify live)
+## Setting rollout percentages (verified live 2 Dec 2026)
 
-Weights go through the documented feature-state endpoint, via `flagsmith api`:
+Percentage weights go through the **Feature Versioning v2 flow** via
+`flagsmith api` — verified live against a real project (10% step,
+then 50/100/0/100, each read-back verified):
 
 ```
-flagsmith api api/v1/environments/{environment_key}/featurestates/{feature_state_id}/ -X PUT --input -
+# 1. create a draft version (returns {"uuid": ...})
+flagsmith api api/v1/environments/{env_id}/features/{feature_id}/versions/ -X POST --input -
+{}
+
+# 2. read the draft's featurestates (draft state id + mv ids)
+flagsmith api api/v1/environments/{env_id}/features/{feature_id}/versions/{uuid}/featurestates/
+
+# 3. edit the draft featurestate (typed feature_state_value required)
+flagsmith api api/v1/environments/{env_id}/features/{feature_id}/versions/{uuid}/featurestates/{state_id}/ -X PUT --input -
 {
   "enabled": true,
+  "feature_state_value": {"type": "unicode", "value": "old"},
   "multivariate_feature_state_values": [
-    {"multivariate_feature_option": <new option id>, "percentage_allocation": 10}
+    {"id": <mv id>, "multivariate_feature_option": <new option id>, "percentage_allocation": 10}
   ]
 }
+
+# 4. publish
+flagsmith api api/v1/environments/{env_id}/features/{feature_id}/versions/{uuid}/publish/ -X POST --input -
+{}
 ```
 
 - The `new` option's `percentage_allocation` is the rollout step; the
   control serves the remainder. If an explicit `old` multivariate
   option exists, send its allocation too (both entries, summing to 100).
-- The feature-state id and the option ids come from
-  `flagsmith feature get <flag> --json` — read them fresh each time.
-- `scripts/rollout.sh` builds exactly this call and refuses to write if
-  the `new` option id cannot be resolved. Verify the percentage
-  afterwards with `flagsmith feature get <flag> --json --jq` — if it
-  does not match, the step did not apply.
+- Ids: `{env_id}` from `flagsmith api api/v1/environments/{env_key}/`;
+  feature id and option ids from `flagsmith feature get <flag>
+  --json` (`.variants[]` in CLI v2.0.0); draft state/mv ids from
+  step 2. Read them fresh each time — never guess.
+- **Legacy fallback (non-v2 environments only):** if the versions
+  endpoint is unavailable, the legacy feature-state PUT still works:
+  `flagsmith api api/v1/environments/{env_key}/featurestates/{id}/ -X PUT --input -`
+  with `{"enabled": true, "multivariate_feature_state_values":
+  [{"multivariate_feature_option": <id>, "percentage_allocation": 10}]}`.
+  On v2 environments that PUT returns 400 (`This environment uses
+  v2 feature versioning`) — use the v2 flow.
+- `scripts/rollout.sh` runs the v2 flow first, falls back to the
+  legacy PUT when the versions endpoint is unavailable, refuses to
+  write if an id cannot be resolved, and asserts the read-back
+  percentage (non-zero exit on mismatch).
 - Native alternative (CLI v2): `flagsmith feature variant update
-  <flag> new --weight 10` sets a variant's weight. Whether it moves
-  the environment allocation or only the option default is unverified —
-  if you use it, verify by read-back (and the dashboard) that the
-  environment percentage actually moved; otherwise use the api PUT.
+  <flag> new --weight 10` only moves the option default, **not** the
+  environment allocation — verified by read-back 2 Dec 2026. Do not
+  use it for rollout steps; use the v2 flow above.
 - If the project has change requests enabled, the write will refuse;
   use the dashboard change-request flow instead.
 
 ## Token efficiency
 
 - `--json` + `--jq` (built into the CLI) or a `jq` pipe, narrow filter
-  on every read. Measured on `demo/feature-get-sample.json`: 1303
-  bytes full → 83 bytes after the verify filter.
+  on every read. Measured on the real CLI v2 output in
+  `demo/feature-get-sample.json`: 228 bytes full → 54 bytes after
+  the narrow filter `{enabled, variants: [.variants[] | {id,
+  weight}]}` (76% smaller). The featurestates verify read is 57
+  bytes recorded.
 - Record `wc -c` of each output in the demo log; the demo run's token
-  count is measured from the saved transcript (tiktoken `cl100k_base`,
-  labelled bytes/4 estimate as fallback).
+  count is measured from the saved transcript + command outputs
+  (count both files and add; tiktoken `cl100k_base`, labelled
+  bytes/4 estimate as fallback). Live run: 843 tokens.
 - Chain with `git`, `gh`, `grep` and CI instead of re-fetching.

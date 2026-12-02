@@ -33,13 +33,20 @@ output it reads as small as possible.
 2. **Human approval.** The user approves the plan (typed `yes` or an
    explicit "go"). Approval covers exactly the steps in the plan —
    nothing beyond it. The approval is recorded in the audit log.
-3. **Apply, one step at a time.** `scripts/rollout.sh <flag> <pct>`
-   defaults to dry-run (prints the exact commands, changes nothing);
-   `--apply` writes. It creates the flag and variant once, then sets
-   the variant's percentage through the documented feature-state
-   endpoint. Ids are resolved from live `feature get --json` output —
-   never guessed; if they cannot be resolved, the script stops and
-   writes nothing. Each step is verified by reading the flag back.
+3. **Apply, one step at a time.** The agent first creates the flag
+   and variant (`feature create` / `feature variant add` — done by
+   the agent, in the worked example by `scripts/demo-run.sh`).
+   `scripts/rollout.sh <flag> <pct>` then resolves ids from live
+   `feature get --json` output, sets one percentage step, and
+   verifies it by reading the flag back. It defaults to dry-run
+   (prints the exact commands, changes nothing); `--apply` writes,
+   and only against a recorded approval artefact (`.rollout-approval`
+   — see Safety model). Percentage weights go through the Feature
+   Versioning v2 flow (draft version → edit → publish; the legacy
+   feature-state PUT is the fallback on non-v2 environments). Ids
+   are never guessed; if they cannot be resolved, the script stops
+   and writes nothing. The verify read-back is asserted: if the
+   percentage doesn't match, the script exits non-zero.
 4. **Watch, then advance or roll back.** After each step, watch for the
    period in the plan. Advance to the next percentage, or roll back
    (`rollout.sh <flag> 0 --apply`) if the rollback rule triggers — and
@@ -60,9 +67,10 @@ Every command below is from the official Flagsmith docs
 | Create the flag (control = current behaviour) | `flagsmith feature create new-checkout --value old --enabled` |
 | Add the change as a variant, serving nobody yet | `flagsmith feature variant add new-checkout --value new --key new --weight 0` |
 | Read the flag's real state (ids, weights) | `flagsmith feature get new-checkout --json` |
-| Set the rollout percentage | `flagsmith api api/v1/environments/{env_key}/featurestates/{id}/ -X PUT --input -` with `{"enabled": true, "multivariate_feature_state_values": [{"multivariate_feature_option": <id>, "percentage_allocation": 10}]}` |
-| Verify the step applied | `flagsmith feature get new-checkout --json --jq '{enabled, weights}'` (narrow filter) |
-| Roll back | same percentage call with `percentage_allocation: 0` |
+| Set the rollout percentage (Feature Versioning v2) | `flagsmith api api/v1/environments/{env_id}/features/{feature_id}/versions/ -X POST --input -` (draft) → `PUT .../versions/{uuid}/featurestates/{state_id}/` with `{"enabled": true, "feature_state_value": {"type": "unicode", "value": "old"}, "multivariate_feature_state_values": [{"id": <mv id>, "multivariate_feature_option": <id>, "percentage_allocation": 10}]}` → `POST .../versions/{uuid}/publish/` |
+| Set the percentage (legacy fallback, non-v2 envs) | `flagsmith api api/v1/environments/{env_key}/featurestates/{id}/ -X PUT --input -` with `{"enabled": true, "multivariate_feature_state_values": [{"multivariate_feature_option": <id>, "percentage_allocation": 10}]}` |
+| Verify the step applied | narrow read-back of the featurestates endpoint, filtered to `{enabled, weights}` — asserted against the requested percentage |
+| Roll back | same percentage flow with `percentage_allocation: 0` |
 
 The flag's own value is the **control**; the variant is the change.
 Setting the variant's `percentage_allocation` to 10 serves the change
@@ -72,16 +80,34 @@ to 10% of users and the control to the remaining 90%.
 
 - Every read is `--json` plus a narrow filter — the CLI's built-in
   `--jq <expr>` flag, or a `jq` pipe. The agent never reads a full API
-  object. Measured on the shipped sample
-  (`ship-this-safely/demo/feature-get-sample.json`, in the documented
-  response shape): **1303 bytes full → 83 bytes after the verify
-  filter** (a 94% reduction), reproduced by `demo-run.sh` on every run.
+  object. Measured on the real CLI v2 `feature get --json` output
+  recorded in the live run
+  (`ship-this-safely/demo/feature-get-sample.json`, the recorded
+  output shape): **228 bytes full → 54 bytes after the narrow filter
+  `{enabled, variants: [.variants[] | {id, weight}]}`** (76%
+  smaller), reproduced by `demo-run.sh` on every run. The verify
+  read on the featurestates endpoint is narrower still: 57 bytes
+  recorded (enabled + weights only).
 - The demo run's token count is **measured, not estimated by eye**:
-  `demo-run.sh` saves the run transcript and counts its tokens with
-  tiktoken (`cl100k_base`); a labelled bytes/4 estimate is the fallback
-  when tiktoken is absent. **Dry-run measured: 218 tokens** (824-byte
-  transcript). Reproduce it:
-  `python3 -c "import tiktoken;print(len(tiktoken.get_encoding('cl100k_base').encode(open('ship-this-safely/demo/demo-transcript.txt').read())))"`
+  `demo-run.sh` saves the run transcript (and, in apply mode, every
+  command's full output) and counts tokens with tiktoken
+  (`cl100k_base`); a labelled bytes/4 estimate is the fallback when
+  tiktoken is absent.
+  **Live run: 843 tokens = 285 (`ship-this-safely/demo/demo-transcript.txt`,
+  993 bytes) + 558 (`ship-this-safely/demo/demo-outputs.txt`, 1792
+  bytes)**, tiktoken `cl100k_base`. Reproduce by counting BOTH files
+  and adding:
+  `python3 -c "import tiktoken;e=tiktoken.get_encoding('cl100k_base');print(sum(len(e.encode(open(f).read())) for f in ['ship-this-safely/demo/demo-transcript.txt','ship-this-safely/demo/demo-outputs.txt']))"`
+  Exclusions: skill loading (SKILL.md + references), one-time setup
+  (CLI install/auth/init), and the 50%/100%/0%/100% continuation
+  steps (`ship-this-safely/demo/rollout-continuation.md`) are not in
+  the 843. The transcript repeats the first line of each command
+  output, so those truncated lines are counted in both files — 843
+  is a slight overcount of unique text, kept as measured.
+  **Dry-run measured: 231 tokens** (867-byte transcript, tiktoken
+  `cl100k_base`, environment with Flagsmith CLI v2.0.0 and `jq` on
+  PATH; without the CLI the transcript's CLI line differs and the
+  count reads 232 — CLI/jq presence is the only variance).
 - The plan, approval and audit log live in the repo, so the skill
   chains with `git`/`gh`/`grep` instead of re-fetching state.
 
@@ -89,13 +115,20 @@ to 10% of users and the control to the remaining 90%.
 
 - **No write without an approved plan and a rollback rule.** The
   rollback rule is a number and a time window, decided up front.
+- **Approval is mechanical, not just conversational.** When the user
+  approves a plan, the agent records it in `.rollout-approval`
+  (flag, approved percentages, who approved, when, rollback rule).
+  `rollout.sh --apply` refuses to write unless that artefact exists
+  and covers the requested flag and percentage — missing or
+  mismatched → exit 1, nothing written.
 - **Dry-run first, every time.** `rollout.sh` defaults to dry-run;
   `--apply` is the only way to write.
 - **Ids are never guessed.** Feature-state and option ids come from
   live `feature get --json` output. Unresolvable → stop, write nothing.
-- **Verify every step.** After each apply, the flag is read back with a
-  narrow filter; if the percentage doesn't match, the step is reported
-  as not applied.
+- **Verify every step — asserted, not eyeballed.** After each apply,
+  the flag is read back with a narrow filter and the percentage is
+  compared numerically; a mismatch (or an unparseable read-back)
+  exits non-zero and the step is reported as not applied.
 - **Production needs explicit approval per plan.** A plan approval
   covers the steps in the plan, nothing beyond it.
 - **No secrets in the open.** API keys are never printed or committed;
@@ -104,6 +137,21 @@ to 10% of users and the control to the remaining 90%.
 - **Everything is logged.** Commands, output byte counts, approvals and
   watch results go into the demo/audit log. If it isn't logged, it
   didn't happen.
+
+## Install the skill
+
+```bash
+git clone https://github.com/swarnnim/ship-this-safely
+cp -r ship-this-safely/ship-this-safely ~/.claude/skills/ship-this-safely
+```
+
+`ship-this-safely/` is an Agent Skill (Agent Skills format,
+agentskills.io): copy the `ship-this-safely/` directory into your
+agent's skills directory — `~/.claude/skills/ship-this-safely/` for
+Claude Code-style agents, or your agent's equivalent — reload the
+agent, then ask it to "ship this safely". Prerequisites: Flagsmith
+CLI v2+, `jq`, bash (Python 3 + tiktoken only for the exact token
+count, optional).
 
 ## Setup (for judges)
 
@@ -130,12 +178,22 @@ flagsmith init --project <project> --environment <environment key>
 ## Run the demo
 
 **Dry-run — no Flagsmith account needed.** Prints the plan and every
-command, measures the transcript, writes the demo log:
+command, measures the transcript, writes the demo log under
+`demo/dry-run/` (a dry run never touches the live evidence in
+`demo/`):
 
 ```bash
 cd ship-this-safely
 bash scripts/demo-run.sh
-# → demo/demo-log.md (token count: 218) and demo/demo-transcript.txt
+# → demo/dry-run/demo-log.md (token count: 231) and demo/dry-run/demo-transcript.txt
+```
+
+**Tests — no account needed.** A stubbed Flagsmith CLI exercises
+`rollout.sh` end to end (approval gate, v2-first publish, legacy
+fallback, asserting verify, octal guard, evidence protection):
+
+```bash
+bash tests/stub-test.sh
 ```
 
 **Live run — needs a Flagsmith account + an approved plan.** Creates
@@ -165,20 +223,44 @@ Change: a redesigned checkout page. Flag `new-checkout`, control value
 6. Cleanup: remove the old checkout code path, disable the flag, close
    the audit log.
 
-## Dry-run vs live — what's verified, honestly
+## Verified live 2 Dec 2026 — what's proven, honestly
+
+**Verified live (real Flagsmith project, Production environment):**
+
+- The full worked example ran against a real project: flag
+  `new-checkout` (312271) and variant `new` (40812) created, the 10%
+  step applied and verified by read-back (10.0%), then the
+  continuation 50% → 100% → rollback 0% → 100%, each verified by
+  read-back. Evidence: `ship-this-safely/demo/demo-log.md`,
+  `demo-transcript.txt`, `demo-outputs.txt`,
+  `rollout-continuation.md`. The flag was left enabled at 100%.
+- **Feature Versioning v2 is the live path.** The legacy
+  featurestates PUT returns 400 (`This environment uses v2 feature
+  versioning`) on v2 environments; the working flow is draft
+  version → edit the draft featurestate (typed `feature_state_value`)
+  → publish. `rollout.sh` now runs that flow first and falls back
+  to the legacy PUT only when the versions endpoint is unavailable.
+  `flagsmith feature variant update --weight` only moves the option
+  default, not the environment allocation — verified by read-back.
+- **Live token count: 843** (285 transcript + 558 command outputs,
+  tiktoken `cl100k_base`; exclusions and the slight double-count of
+  truncated first lines are stated in Token efficiency above and in
+  the demo log's correction note).
 
 **Verified by running (this repo, no account):**
 
-- `bash -n` syntax checks pass on both scripts.
+- `bash -n` syntax checks pass on both scripts and the test suite.
 - `demo-run.sh` runs end to end in dry-run: plan printed, commands
-  printed, demo log + transcript written, token count measured
-  (**218 tokens**, tiktoken `cl100k_base`, independently reproduced).
-- `rollout.sh`'s id resolution and PUT-body construction were tested
-  against a stubbed CLI returning the documented response shape: ids
-  resolve, the body is correct with and without an explicit `old`
-  option, and the script refuses (exit 1, nothing written) when the
-  `new` option id cannot be resolved. Bad percentages are rejected
-  (exit 2).
+  printed, demo log + transcript written under `demo/dry-run/`,
+  token count measured (**231 tokens**, tiktoken `cl100k_base`).
+- `tests/stub-test.sh` (12 tests, stubbed CLI): dry-run writes
+  nothing; unresolvable id refuses; `--apply` without an approval
+  artefact refuses; wrong percent / wrong flag in the artefact
+  refuses; the v2-first path publishes and verifies; a verify
+  mismatch exits non-zero; `08` and `007` percentages work; the
+  legacy fallback works when the versions endpoint is unavailable;
+  bad percentages are rejected (exit 2); a demo dry-run leaves the
+  live evidence in `demo/` byte-identical.
 - Every CLI command used is from the official Flagsmith docs (CLI page
   and the "Set Up an Experiment with a Coding Agent" guide, checked
   1 Dec 2026), including non-interactive auth via `FLAGSMITH_API_KEY`.
@@ -188,17 +270,13 @@ Change: a redesigned checkout page. Flag `new-checkout`, control value
   `api <path> -X PUT --input -`, `init` (writes `flagsmith.json`),
   `--jq`, and `--no-input` all exist with the flags the skill uses.
 
-**Needs a live Flagsmith account (the `--apply` run):**
+**Not verified / honest limits:**
 
-- The percentage-setting call (`flagsmith api` on the feature-state
-  endpoint) is built from the documented endpoint and body shape; it
-  is the one step to confirm against a real project. The script prints
-  the exact call in dry-run first, so nothing is hidden, and
-  `LIVE_RUN.md` documents the REST fallback if the `api` path form
-  differs on the installed CLI version.
-- The live token count (transcript + real command outputs) is recorded
-  by the same script during the `--apply` run; the submission form
-  carries it once the live run is done.
+- The legacy-PUT fallback path is covered by the stub tests, not by
+  a live non-v2 environment (the live project is v2).
+- The 843-token count is the demo run's agent-visible text only —
+  see the exclusions in Token efficiency. It is not a whole-session
+  cost.
 
 ## Repo layout
 
@@ -211,12 +289,17 @@ ship-this-safely/                  ← the Agent Skill (name matches SKILL.md)
 ├── references/
 │   ├── cli-cheatsheet.md          ← verified CLI commands + auth
 │   └── safety-checklist.md        ← pre-apply checks
+├── tests/
+│   ├── stub-test.sh               ← stub-CLI test suite (12 tests)
+│   └── stub/flagsmith             ← CLI test double
 └── demo/
-    ├── demo-log.md                ← recorded dry-run (218 tokens)
-    ├── demo-transcript.txt        ← the measured transcript
-    ├── demo-outputs.txt           ← command outputs (populated by --apply runs)
+    ├── demo-log.md                ← LIVE run log (843 tokens; correction note appended)
+    ├── demo-transcript.txt        ← live-run transcript (285 tokens, evidence)
+    ├── demo-outputs.txt           ← live-run command outputs (558 tokens, evidence)
+    ├── rollout-continuation.md    ← 50/100/0/100 continuation evidence
     ├── demo-log-template.md       ← template for manual runs
-    └── feature-get-sample.json    ← sample response for the byte check
+    ├── feature-get-sample.json    ← real CLI v2 feature get output (byte check)
+    └── dry-run/                   ← recorded dry-run outputs (231 tokens)
 README.md                          ← this file
 LIVE_RUN.md                        ← exact live-run commands
 SUBMISSION.md                      ← WeMakeDevs submission form text
