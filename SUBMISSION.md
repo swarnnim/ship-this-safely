@@ -21,7 +21,7 @@ https://github.com/swarnnim/ship-this-safely
 
 **Demo video (<3 min)**
 
-{{VIDEO_URL}}
+https://youtu.be/9_dfaREspnM
 
 **Token count of the demo run** (Flagsmith Agent Skills track)
 
